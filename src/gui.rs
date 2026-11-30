@@ -390,6 +390,11 @@ struct App {
     dirty_since: Option<Instant>,
     devices: DeviceList,
     device_ids: Vec<String>,
+    /// Bluetooth outputs (Linux): the codecs each can use and the one in use.
+    bt_codecs: std::collections::HashMap<String, (Vec<backend::BtCodec>, Option<String>)>,
+    /// Outputs whose codec chosen in MultiAudio is already set for this
+    /// connection (set again when they reconnect).
+    codec_set: std::collections::HashSet<String>,
     engine: Option<Engine>,
     engine_topo: Option<Topology>,
     /// Engine route index → index in cfg.outputs (for the running engine).
@@ -472,6 +477,8 @@ impl App {
             dirty_since: None,
             device_ids: devices.all_ids(),
             devices,
+            bt_codecs: backend::bt_codecs(),
+            codec_set: Default::default(),
             engine: None,
             engine_topo: None,
             route_output: Vec::new(),
@@ -519,7 +526,12 @@ impl App {
     }
 
     fn plan(&self) -> Plan {
-        plan::make_plan(&self.cfg, &self.devices, self.vout.is_some())
+        // Linux: MultiAudio's own output is a sound card that is always
+        // there (snd-aloop). While off, show every output as it will play
+        // once on (the video output too: position, delay), not as if the
+        // system played it directly (2026-11-30).
+        let preview = cfg!(target_os = "linux") && !self.want_running;
+        plan::make_plan(&self.cfg, &self.devices, self.vout.is_some() || preview)
     }
 
     fn start_engine(&mut self) {
@@ -730,6 +742,56 @@ impl App {
         self.device_ids = self.devices.all_ids();
         self.last_scan = Instant::now();
         self.sync_names();
+        self.bt_codecs = backend::bt_codecs();
+        self.keep_codecs();
+    }
+
+    /// Bluetooth (Linux): an output whose codec was chosen in MultiAudio
+    /// gets it again when it connects (once a connection: changed from
+    /// elsewhere meanwhile, it is left as it is until the next one).
+    fn keep_codecs(&mut self) {
+        self.codec_set.retain(|id| self.bt_codecs.contains_key(id));
+        let mut todo = Vec::new();
+        for o in &self.cfg.outputs {
+            let (Some(want), Some((codecs, active))) = (&o.codec, self.bt_codecs.get(&o.id)) else { continue };
+            if self.codec_set.contains(&o.id) {
+                continue;
+            }
+            if active.as_ref() == Some(want) || !codecs.iter().any(|c| &c.id == want) {
+                self.codec_set.insert(o.id.clone());
+            } else {
+                todo.push((o.id.clone(), want.clone()));
+            }
+        }
+        for (id, want) in todo {
+            self.codec_set.insert(id.clone());
+            self.switch_codec(&id, &want, false);
+        }
+    }
+
+    /// Switches a Bluetooth output to a codec (`chosen`: by the user now,
+    /// remembered for the next connections, also the one already in use).
+    fn switch_codec(&mut self, id: &str, codec: &str, chosen: bool) {
+        let name = self.bt_codecs.get(id).and_then(|(cs, _)| cs.iter().find(|c| c.id == codec)).map(|c| c.name.clone()).unwrap_or_else(|| codec.to_string());
+        if chosen {
+            if let Some(o) = self.cfg.outputs.iter_mut().find(|o| o.id == id) {
+                o.codec = Some(codec.to_string());
+            }
+            self.codec_set.insert(id.to_string());
+            if self.bt_codecs.get(id).and_then(|(_, a)| a.as_deref()) == Some(codec) {
+                crate::diag::log(format!("codec di «{}»: {name} (scelto, era già quello)", backend::display_name(id)));
+                return;
+            }
+        }
+        match backend::set_bt_codec(id, codec) {
+            Ok(()) => {
+                crate::diag::log(format!("codec di «{}»: {name}{}", backend::display_name(id), if chosen { " (scelto)" } else { " (quello scelto in MultiAudio)" }));
+                if let Some((_, active)) = self.bt_codecs.get_mut(id) {
+                    *active = Some(codec.to_string());
+                }
+            }
+            Err(e) => self.push_log(format!("«{}»: non riesco a passare a {name}: {e}", backend::display_name(id))),
+        }
     }
 
     /// Every output is called as its device calls itself (see
@@ -1346,6 +1408,9 @@ impl App {
         };
 
         let mut forget = None;
+        // Bluetooth (Linux): the codecs it can use, when there is a choice
+        let codecs = if kind == DevKind::Bluetooth { self.bt_codecs.get(id).cloned().filter(|(cs, _)| cs.len() > 1) } else { None };
+        let mut pick: Option<String> = None;
         let fill = if enabled { CARD } else { CARD_OFF };
         let stroke = if is_main { Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6)) } else { Stroke::new(1.0_f32, BORDER) };
         egui::Frame::new().fill(fill).stroke(stroke).corner_radius(CornerRadius::same(14)).inner_margin(14.0).show(ui, |ui| {
@@ -1630,7 +1695,22 @@ impl App {
                     }
                 }
             });
+            if let Some((codecs, active)) = &codecs {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Codec").color(DIM));
+                    for c in codecs {
+                        let on = active.as_deref() == Some(c.id.as_str());
+                        let tip = "Come il computer manda l'audio a questa cassa. Se con un codec non si sente (o non dice il suo ritardo: niente «ms» accanto al nome), provane un altro: SBC va con tutte. La scelta resta: MultiAudio la rimette quando la cassa si ricollega.";
+                        if ui.selectable_label(on, &c.name).on_hover_text(tip).clicked() {
+                            pick = Some(c.id.clone());
+                        }
+                    }
+                });
+            }
         });
+        if let Some(c) = pick {
+            self.switch_codec(id, &c, true);
+        }
         forget
     }
 

@@ -112,7 +112,11 @@ pub fn merge_levels(old: &[Option<f32>], new: &[(usize, f32)]) -> Vec<Option<f32
 /// Latency an output declares: the device's when connected, else what it
 /// declared the last time it was.
 fn latency_of(cfg: &Config, devs: &DeviceList, id: &str) -> Option<f32> {
-    devs.output(id).and_then(|d| d.latency_ms).or_else(|| cfg.outputs.iter().find(|o| o.id == id).and_then(|o| o.latency_ms))
+    // (a remembered 0 is no latency told: a version that took a Bluetooth
+    // "no report" for 0 saved some)
+    devs.output(id)
+        .and_then(|d| d.latency_ms)
+        .or_else(|| cfg.outputs.iter().find(|o| o.id == id).and_then(|o| o.latency_ms).filter(|l| *l > 0.0))
 }
 
 /// The delays are set against the slowest of the outputs in the list.
@@ -145,10 +149,20 @@ pub fn main_output(cfg: &Config, devs: &DeviceList) -> Option<String> {
     if !cfg.video_output.is_empty() && enabled.contains(&cfg.video_output.as_str()) && devs.output(&cfg.video_output).is_some() {
         return Some(cfg.video_output.clone());
     }
-    // Slowest connected output, from the latency it declares.
+    // Slowest connected output, from the latency it declares. (Linux: a
+    // Bluetooth output only tells it while it plays; until then, what it
+    // told the last time. Otherwise a wired output, the only one that
+    // declares, passed for the slowest: 2026-11-30.)
+    let declared = |id: &str| {
+        if cfg!(target_os = "linux") {
+            devs.output(id).and(latency_of(cfg, devs, id))
+        } else {
+            devs.output(id).and_then(|d| d.latency_ms)
+        }
+    };
     let slowest = enabled
         .iter()
-        .filter_map(|id| devs.output(id).and_then(|d| d.latency_ms).map(|l| (*id, l)))
+        .filter_map(|id| declared(id).map(|l| (*id, l)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|x| x.0.to_string());
     if slowest.is_some() {
@@ -253,7 +267,13 @@ pub fn make_plan(cfg: &Config, devs: &DeviceList, vout: bool) -> Plan {
 /// after MultiAudio's buffer.
 fn after_buffer_ms(cfg: &Config, devs: &DeviceList, main: Option<&str>) -> f32 {
     let Some(main) = main else { return OWN_PATH_MS };
-    let lat = devs.output(main).and_then(|d| d.latency_ms).unwrap_or(0.0);
+    // (Linux: a Bluetooth output tells it only while it plays: until then,
+    // what it told the last time, as for choosing the video output)
+    let lat = if cfg!(target_os = "linux") {
+        latency_of(cfg, devs, main).unwrap_or(0.0)
+    } else {
+        devs.output(main).and_then(|d| d.latency_ms).unwrap_or(0.0)
+    };
     let delay = cfg.outputs.iter().find(|o| o.id == main).map(|o| o.delay_ms).unwrap_or(0.0);
     lat + (delay - idle_wait_ms(cfg, devs)).max(0.0) + OWN_PATH_MS
 }
@@ -316,13 +336,19 @@ pub fn estimated_delay(cfg: &Config, devs: &DeviceList, plan: &Plan, output_id: 
 /// that are connected).
 pub fn fill_auto_delays(cfg: &mut Config, devs: &DeviceList) {
     for o in cfg.outputs.iter_mut() {
-        if let Some(l) = devs.output(&o.id).and_then(|d| d.latency_ms) {
+        if o.latency_ms == Some(0.0) {
+            o.latency_ms = None; // (see `latency_of`)
+        }
+        if let Some(l) = devs.output(&o.id).and_then(|d| d.latency_ms).filter(|l| *l > 0.0) {
             if o.latency_ms.map(|was| (was - l).abs() > 0.5).unwrap_or(true) {
                 o.latency_ms = Some(l);
             }
         }
     }
-    let plan = make_plan(cfg, devs, false);
+    // (Linux: MultiAudio always plays every output from its own output, a
+    // sound card that is always there: delays as it plays them, not as if
+    // the system played the video output directly.)
+    let plan = make_plan(cfg, devs, cfg!(target_os = "linux"));
     let updates: Vec<(usize, f32)> = cfg
         .outputs
         .iter()

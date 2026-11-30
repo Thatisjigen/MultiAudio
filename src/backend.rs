@@ -1052,6 +1052,38 @@ pub fn system_output_is_vout() -> bool {
     false
 }
 
+/// A Bluetooth codec an output can use (Linux: a profile of its card).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtCodec {
+    /// What the system calls the choice (Linux: the card profile, e.g.
+    /// `a2dp-sink-sbc`): what is saved in the settings.
+    pub id: String,
+    /// What it is called: SBC, AAC, …
+    pub name: String,
+}
+
+/// For each Bluetooth output (by id): the codecs it can use now and the one
+/// in use. Linux only: elsewhere the system chooses.
+pub fn bt_codecs() -> std::collections::HashMap<String, (Vec<BtCodec>, Option<String>)> {
+    #[cfg(target_os = "linux")]
+    return pulse::bt_codecs();
+    #[allow(unreachable_code)]
+    Default::default()
+}
+
+/// Switches a Bluetooth output to one of its codecs (Linux). Its output goes
+/// away for a moment and comes back with the same id; the system remembers
+/// the choice for the next connections too.
+pub fn set_bt_codec(output_id: &str, codec_id: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return pulse::set_bt_codec(output_id, codec_id);
+    #[allow(unreachable_code)]
+    {
+        let _ = (output_id, codec_id);
+        bail!("qui il codec lo sceglie il sistema")
+    }
+}
+
 /// Volume slider of an output (0..1) and its linear gain, if it has one.
 pub fn output_volume(id: &str) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
@@ -1563,6 +1595,9 @@ pub mod pulse {
         api: String,
         /// `api.bluez5.path`: the Bluetooth device in BlueZ
         bluez_path: Option<String>,
+        /// `device.name`: its card (Bluetooth: `bluez_card.…`, whose
+        /// profiles are the codecs)
+        card: Option<String>,
     }
 
     /// Wired outputs: PipeWire tells its clients nothing about the latency
@@ -1573,6 +1608,9 @@ pub mod pulse {
     /// The delay a Bluetooth device reports for its audio (A2DP delay
     /// reporting, `org.bluez.MediaTransport1.Delay`, in tenths of a ms):
     /// what macOS would declare for it. PipeWire does not pass it on.
+    /// 0 is no report (yet), not a device without delay: unknown. (A Google
+    /// speaker in AAC said 0 and played nothing; in SBC it says 525 ms:
+    /// 2026-11-30.)
     fn bluez_delay_ms(device_path: &str) -> Option<f32> {
         let run = |args: &[&str]| -> Option<String> {
             let o = std::process::Command::new("busctl").args(args).output().ok()?;
@@ -1586,6 +1624,7 @@ pub mod pulse {
                 let v = run(&["--system", "get-property", "org.bluez", p, "org.bluez.MediaTransport1", "Delay"])?;
                 v.split_whitespace().nth(1)?.parse::<u32>().ok()
             })
+            .filter(|tenths| *tenths > 0)
             .max()
             .map(|tenths| tenths as f32 / 10.0)
     }
@@ -1605,7 +1644,7 @@ pub mod pulse {
                 if let Some(d) = cur.take() {
                     res.push(d);
                 }
-                cur = Some(PaDev { name: String::new(), desc: String::new(), channels: 2, rate: 48000, api: String::new(), bluez_path: None });
+                cur = Some(PaDev { name: String::new(), desc: String::new(), channels: 2, rate: 48000, api: String::new(), bluez_path: None, card: None });
                 continue;
             }
             let Some(d) = cur.as_mut() else { continue };
@@ -1617,6 +1656,8 @@ pub mod pulse {
                 d.api = v;
             } else if let Some(v) = prop("api.bluez5.path") {
                 d.bluez_path = Some(v);
+            } else if let Some(v) = prop("device.name") {
+                d.card = Some(v);
             } else if let Some(v) = t.strip_prefix("Description: ") {
                 d.desc = v.to_string();
             } else if let Some(v) = t.strip_prefix("Sample Specification: ") {
@@ -1635,6 +1676,71 @@ pub mod pulse {
         }
         res.retain(|d| !d.name.is_empty());
         res
+    }
+
+    /// Bluetooth cards: their A2DP playback profiles that can be used now
+    /// (one per codec) and the active one. (`pactl list cards`: the profile
+    /// text comes from PipeWire, in its language, "… codec AAC)".)
+    fn bt_cards() -> std::collections::HashMap<String, (Vec<BtCodec>, Option<String>)> {
+        let mut cards = std::collections::HashMap::new();
+        let Ok(out) = std::process::Command::new("pactl").args(["list", "cards"]).env("LC_ALL", "C").output() else {
+            return cards;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (mut name, mut in_profiles) = (String::new(), false);
+        for line in text.lines() {
+            let t = line.trim();
+            if line.starts_with("Card #") {
+                name.clear();
+                in_profiles = false;
+            } else if let Some(v) = t.strip_prefix("Name: ") {
+                name = v.to_string();
+            } else if !name.starts_with("bluez_card.") {
+                continue;
+            } else if t == "Profiles:" {
+                in_profiles = true;
+            } else if let Some(v) = t.strip_prefix("Active Profile: ") {
+                in_profiles = false;
+                cards.entry(name.clone()).or_insert_with(|| (Vec::new(), None)).1 = Some(v.to_string());
+            } else if in_profiles {
+                let Some((id, rest)) = t.split_once(": ") else { continue };
+                let plays = rest.contains("available: yes") && !rest.contains("sinks: 0");
+                if !id.starts_with("a2dp-sink") || !plays {
+                    continue;
+                }
+                let codec = rest.split_once("codec ").and_then(|(_, c)| c.split(')').next()).map(str::trim).filter(|c| !c.is_empty());
+                let entry = cards.entry(name.clone()).or_insert_with(|| (Vec::new(), None));
+                entry.0.push(BtCodec { id: id.to_string(), name: codec.unwrap_or(id).to_string() });
+            }
+        }
+        cards
+    }
+
+    pub fn bt_codecs() -> std::collections::HashMap<String, (Vec<BtCodec>, Option<String>)> {
+        let cards = bt_cards();
+        pactl("sinks")
+            .into_iter()
+            .filter(|d| d.api == "bluez5")
+            .filter_map(|d| {
+                let (mut codecs, active) = cards.get(d.card.as_deref()?)?.clone();
+                codecs.sort_by(|a, b| a.name.cmp(&b.name));
+                Some((format!("pulse:{}", d.name), (codecs, active)))
+            })
+            .collect()
+    }
+
+    pub fn set_bt_codec(output_id: &str, codec_id: &str) -> Result<()> {
+        let name = output_id.strip_prefix("pulse:").ok_or_else(|| anyhow!("non è un'uscita PipeWire"))?;
+        let card = pactl("sinks")
+            .into_iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.card)
+            .ok_or_else(|| anyhow!("uscita non trovata (scollegata?)"))?;
+        let out = std::process::Command::new("pactl").args(["set-card-profile", &card, codec_id]).env("LC_ALL", "C").output()?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
     }
 
     pub fn list() -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {

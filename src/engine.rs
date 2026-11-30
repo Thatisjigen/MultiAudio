@@ -85,6 +85,14 @@ const ERR_SMOOTH_S: f64 = 0.5;
 const FADE_S: f64 = 0.006;
 /// Delay changes larger than this jump (with a fade); smaller ones glide.
 const JUMP_ON_CHANGE_MS: f32 = 2.0;
+/// How long the buffer must stay off its target before an output re-locks
+/// (a jump, with a fade: a short gap in the sound). Linux: a callback the
+/// system runs late (busy) leaves the buffer off target for a moment only,
+/// and re-locking for each of those cut the sound every now and then
+/// (2026-11-30). Elsewhere it re-locks at once, as before.
+const JUMP_PERSIST_S: f64 = if cfg!(target_os = "linux") { 0.3 } else { 0.0 };
+/// Off by more than this, re-lock at once all the same.
+const JUMP_NOW_MS: f64 = 250.0;
 const MAX_RING_CHANNELS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1729,6 +1737,9 @@ pub struct Reader {
     probe: Vec<f32>,
     probe_idx: usize,
     need_ema: f64,
+    /// For how long (s) the buffer has been off its target by more than
+    /// the re-lock threshold (see `JUMP_PERSIST_S`).
+    off_s: f64,
     /// What this output takes from the upmix, if anything.
     role: Option<Upmix>,
     /// How much of what left and right have in common the centre speaker
@@ -1865,6 +1876,7 @@ impl Reader {
             probe: make_probe(out_rate),
             probe_idx: usize::MAX,
             need_ema: 0.0,
+            off_s: 0.0,
             role: None,
             share: f32::NAN,
             rear_as_is,
@@ -2039,17 +2051,23 @@ impl Reader {
             } else if fill > cap - 4.0 * wchunk as f64 - 4096.0 {
                 // Data about to be overwritten: resync immediately.
                 self.jump_to(w_est - target);
-            } else if self.fade_dir == 0
-                && ((delay - self.last_delay).abs() >= JUMP_ON_CHANGE_MS || (fill - target).abs() > jump_thresh)
-            {
-                self.fade_dir = -1;
             } else if self.fade_dir == 0 {
-                let err = fill - target;
-                let a = 1.0 - (-dt / ERR_SMOOTH_S).exp();
-                self.err_ema += (err - self.err_ema) * a;
-                let imax = MAX_CORR * in_rate / KI;
-                self.integ = (self.integ + self.err_ema * dt).clamp(-imax, imax);
-                self.corr = ((KP * self.err_ema + KI * self.integ) / in_rate).clamp(-MAX_CORR, MAX_CORR);
+                let off = (fill - target).abs();
+                self.off_s = if off > jump_thresh { self.off_s + dt } else { 0.0 };
+                let off_long = off > jump_thresh && (self.off_s >= JUMP_PERSIST_S || off > JUMP_NOW_MS * 1e-3 * in_rate);
+                if (delay - self.last_delay).abs() >= JUMP_ON_CHANGE_MS || off_long {
+                    self.fade_dir = -1;
+                    self.off_s = 0.0;
+                } else if self.off_s == 0.0 {
+                    // Rate correction, on target only: a moment off target
+                    // (waiting to see if it lasts) is not chased.
+                    let err = fill - target;
+                    let a = 1.0 - (-dt / ERR_SMOOTH_S).exp();
+                    self.err_ema += (err - self.err_ema) * a;
+                    let imax = MAX_CORR * in_rate / KI;
+                    self.integ = (self.integ + self.err_ema * dt).clamp(-imax, imax);
+                    self.corr = ((KP * self.err_ema + KI * self.integ) / in_rate).clamp(-MAX_CORR, MAX_CORR);
+                }
             }
             self.ctl.st_buffer_ms.store(((fill - (HALF + 2) as f64) / in_rate * 1000.0) as f32);
         }

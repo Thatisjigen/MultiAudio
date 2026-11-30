@@ -136,6 +136,11 @@ pub struct OutputConfig {
     /// automatic delays of the others stay right while it is disconnected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<f32>,
+    /// Bluetooth (Linux): the codec chosen in MultiAudio (the system's name
+    /// for it, see `backend::BtCodec`), set again whenever it connects. Not
+    /// set: the system's choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
     /// How loud its speakers sounded where the calibration microphone was,
     /// dB (the same test signal on every output, so only the differences
     /// between outputs mean something; with the volumes as they were then).
@@ -164,6 +169,7 @@ impl Default for OutputConfig {
             bass: None,
             centre: false,
             latency_ms: None,
+            codec: None,
             level_db: None,
             surround_db: 0.0,
         }
@@ -293,6 +299,7 @@ impl Config {
                         bass: None,
                         centre: false,
                         latency_ms: None,
+                        codec: None,
                         level_db: None,
                         surround_db: 0.0,
                     });

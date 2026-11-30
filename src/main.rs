@@ -124,9 +124,15 @@ fn list() -> anyhow::Result<()> {
         let _ = writeln!(out, "  {:<50} {}ch  id={}", i.label, i.channels, i.id);
     }
     let _ = writeln!(out, "USCITE:");
+    let codecs = backend::bt_codecs();
     for o in &d.outputs {
         let lat = o.latency_ms.map(|l| format!("  latenza dichiarata {l:.0} ms")).unwrap_or_default();
         let _ = writeln!(out, "  {:<40} {:<10} {}ch  id={}{lat}", o.label, o.kind.label(), o.channels, o.id);
+        // Bluetooth (Linux): the codec in use, and the others it can use
+        if let Some((cs, active)) = codecs.get(&o.id) {
+            let names: Vec<String> = cs.iter().map(|c| if active.as_deref() == Some(c.id.as_str()) { format!("[{}]", c.name) } else { c.name.clone() }).collect();
+            let _ = writeln!(out, "      codec: {}", names.join(", "));
+        }
     }
     if let Some(def) = backend::default_output_id() {
         let _ = writeln!(out, "USCITA DI SISTEMA: {}", backend::display_name(&def));
