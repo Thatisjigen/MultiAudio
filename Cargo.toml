@@ -1,6 +1,6 @@
 [package]
 name = "multiaudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Route one audio source to several outputs (Bluetooth + wired) with per-output delay, clock-drift correction and microphone auto-calibration"
 license = "GPL-3.0-only"
