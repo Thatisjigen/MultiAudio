@@ -60,6 +60,24 @@ poi `systemctl --user restart wireplumber`. Senza, «MultiAudio» c'è lo stesso
 
 Su Linux MultiAudio sta anche nella **barra di sistema** (icona con menu: acceso/spento, uscite, apri, avvio all'accesso, esci); chiudere la finestra non lo spegne.
 
+#### Tempo reale (consigliato)
+
+Con il permesso, l'audio di MultiAudio passa davanti ai programmi normali (sotto solo a PipeWire): un gioco o una compilazione non fanno sfasare le uscite. Senza, funziona lo stesso, ma quando il computer è sotto sforzo le uscite possono andare fuori sincrono tra loro. Il permesso è il limite `rtprio` (`ulimit -r` maggiore di 0), di solito dato a un gruppo, e si prepara una volta. Su Arch:
+
+```bash
+sudo pacman -S realtime-privileges
+sudo usermod -aG realtime "$USER"
+```
+
+Su altre distribuzioni basta un file in `/etc/security/limits.d/` con, per esempio, `@audio - rtprio 95`, e l'utente nel gruppo `audio`. Poi esci e rientra (o riavvia): lo stesso permesso lo usa anche PipeWire. Per controllare, con MultiAudio acceso:
+
+```bash
+ulimit -r                                              # maggiore di 0
+ps -L -o cls,rtprio,comm -p "$(pgrep -x multiaudio)"     # FF 70 su multiaudio-puls e threaded-ml
+```
+
+Cosa ha ottenuto MultiAudio è scritto anche in `diagnostica.log`, nella cartella della configurazione (`multiaudio --config-path`).
+
 ## Compilazione
 
 Serve [Rust](https://rustup.rs).
@@ -92,6 +110,7 @@ cargo build --release
 multiaudio --list          # elenca i dispositivi
 multiaudio --headless      # esegue il config salvato senza finestra
 multiaudio --cleanup       # dopo un crash: toglie l'uscita «MultiAudio» e rimette quella di prima
+multiaudio --config-path   # dove si trova la configurazione (accanto c'è diagnostica.log)
 ```
 
 ## Licenza

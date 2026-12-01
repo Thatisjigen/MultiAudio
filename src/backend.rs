@@ -1807,6 +1807,60 @@ pub mod pulse {
 
     type Body = Box<dyn FnMut(&Simple, &mut [f32]) -> Result<(), String> + Send>;
 
+    /// Real-time priority of the stream threads: above every normal program,
+    /// below PipeWire's own threads (88 by default), which must run first.
+    const RT_PRIO: i32 = 70;
+    /// Without real time: the nice PipeWire uses for its main thread.
+    const NICE: i32 = -11;
+
+    /// Puts the calling stream thread ahead of normal programs. Called before
+    /// `Simple::new`: the libpulse thread it creates, which talks to the
+    /// server, inherits it. Without it a busy computer (a game, a build)
+    /// makes the streams late, the server plays silence for them and the
+    /// outputs slip apart (2026-12-01: 39 underruns during a build). Real
+    /// time needs permission (RLIMIT_RTPRIO, usually given to a group such
+    /// as `realtime`); without it a lower nice if allowed, else as before.
+    /// Logged once, and again if the result changes.
+    fn promote_thread() {
+        static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let limit = |res| {
+            let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit only writes into `l`.
+            if unsafe { libc::getrlimit(res, &mut l) } == 0 { l.rlim_cur } else { 0 }
+        };
+        // Within the limit; with no limit, try anyway (CAP_SYS_NICE).
+        let max = limit(libc::RLIMIT_RTPRIO);
+        let prio = if max == 0 { RT_PRIO } else { RT_PRIO.min(max.min(99) as i32) };
+        // SAFETY: sched_param is plain data; zeroed covers the fields some
+        // libcs add after sched_priority.
+        let mut p: libc::sched_param = unsafe { std::mem::zeroed() };
+        p.sched_priority = prio;
+        // SAFETY: changes the scheduling of this thread only.
+        let rc = unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p) };
+        let (code, msg) = if rc == 0 {
+            (1u8, format!("audio in tempo reale (SCHED_FIFO, priorità {prio})"))
+        } else {
+            let why = std::io::Error::from_raw_os_error(rc);
+            // lowest nice the limit allows: 20 - RLIMIT_NICE
+            let nice = NICE.max(20 - limit(libc::RLIMIT_NICE).min(40) as i32);
+            // SAFETY: PRIO_PROCESS with 0 is the calling thread on Linux.
+            if nice < 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } == 0 {
+                (2, format!("tempo reale non concesso ({why}): audio con nice {nice}"))
+            } else {
+                (
+                    3,
+                    format!(
+                        "tempo reale non concesso ({why}): audio a priorità normale, sotto sforzo le uscite \
+                         possono sfasarsi (serve il permesso RLIMIT_RTPRIO, di solito un gruppo come «realtime»)"
+                    ),
+                )
+            }
+        };
+        if LAST.swap(code, Ordering::Relaxed) != code {
+            crate::diag::log(msg);
+        }
+    }
+
     fn spawn(
         name: String,
         fmt: StreamFormat,
@@ -1818,6 +1872,7 @@ pub mod pulse {
         let st = stop.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let thread = std::thread::Builder::new().name("multiaudio-pulse".into()).spawn(move || {
+            promote_thread();
             let spec = Spec { format: Format::F32le, channels: fmt.channels as u8, rate: fmt.rate };
             let chunk = (fmt.rate as usize / 200).max(64); // 5 ms
             let bytes = (chunk * fmt.channels * 4) as u32;

@@ -65,6 +65,8 @@ windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_Audi
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libpulse-binding = "2.28"
 libpulse-simple-binding = "2.28"
+# real-time priority for the stream threads (pthread_setschedparam, rlimits)
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

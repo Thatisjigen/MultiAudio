@@ -2037,6 +2037,7 @@ dependencies = [
  "dispatch2",
  "eframe",
  "ksni",
+ "libc",
  "libpulse-binding",
  "libpulse-simple-binding",
  "objc2 0.6.5",
